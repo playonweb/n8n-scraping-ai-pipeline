@@ -1,0 +1,6 @@
+.env
+node_modules/
+scraper/node_modules/
+scraper/dist/
+.DS_Store
+*.log

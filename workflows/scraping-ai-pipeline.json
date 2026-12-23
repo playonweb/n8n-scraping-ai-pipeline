@@ -1,0 +1,183 @@
+{
+  "name": "Automated Scraping & AI Data Pipeline",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## 1. Schedule & Fetch\nRuns daily (configurable cron) and calls the companion TypeScript/Cheerio scraper microservice with retries and backoff.",
+        "height": 340,
+        "width": 520,
+        "color": 4
+      },
+      "id": "scrape-sticky-1",
+      "name": "Sticky Note 1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [160, 120]
+    },
+    {
+      "parameters": {
+        "content": "## 2. Dedup & AI Extraction\nDeduplicates items deterministically, slices to a safe batch size to control LLM cost, and extracts structured JSON fields via OpenAI.",
+        "height": 340,
+        "width": 540,
+        "color": 5
+      },
+      "id": "scrape-sticky-2",
+      "name": "Sticky Note 2",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [720, 120]
+    },
+    {
+      "parameters": {
+        "content": "## 3. Storage & Digest\nIdempotently upserts records into Postgres (`ON CONFLICT DO UPDATE`) and posts a daily Slack digest of newly discovered items.",
+        "height": 380,
+        "width": 540,
+        "color": 6
+      },
+      "id": "scrape-sticky-3",
+      "name": "Sticky Note 3",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [1300, 100]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 24
+            }
+          ]
+        }
+      },
+      "id": "scrape-trigger",
+      "name": "Schedule: Daily Run",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [220, 260]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.SCRAPER_SERVICE_URL || 'http://scraper:3001') + '/scrape' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  url: $env.TARGET_SCRAPE_URL || 'https://news.ycombinator.com',\n  itemSelector: '.athing',\n  titleSelector: '.titleline > a',\n  linkSelector: '.titleline > a',\n  limit: 10\n}) }}",
+        "options": {
+          "timeout": 20000
+        }
+      },
+      "id": "scrape-http",
+      "name": "HTTP: Call TS Scraper",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [440, 260],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "jsCode": "const rawItems = Array.isArray($json.items) ? $json.items : [];\nconst seen = new Set();\nconst batch = [];\n\nfor (const entry of rawItems) {\n  const url = String(entry.link || '').trim();\n  const title = String(entry.title || '').trim();\n  if (!url || !title) continue;\n  if (seen.has(url)) continue;\n  seen.add(url);\n\n  batch.push({\n    id: entry.id || `${url.length}-${title.slice(0, 12).replace(/\\W+/g, '').toLowerCase()}`,\n    title,\n    url,\n    raw_text: String(entry.rawText || '').slice(0, 1000),\n    source_url: $json.sourceUrl || '',\n    scraped_at: $json.scrapedAt || new Date().toISOString()\n  });\n}\n\nreturn batch.slice(0, 10).map((item) => ({ json: item }));"
+      },
+      "id": "scrape-dedup",
+      "name": "Deduplicate & Batch",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [780, 260]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/chat/completions",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "openAiApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  model: 'gpt-4o-mini',\n  temperature: 0.1,\n  response_format: { type: 'json_object' },\n  messages: [\n    {\n      role: 'system',\n      content: 'You extract structured market intelligence. Return strict JSON with keys: category (string), relevance_score (0-100 integer), summary (max 20 words), tags (array of max 3 short strings).'\n    },\n    {\n      role: 'user',\n      content: `Title: ${$json.title}\\nURL: ${$json.url}\\nContext: ${$json.raw_text}`\n    }\n  ]\n}) }}",
+        "options": {
+          "timeout": 20000
+        }
+      },
+      "id": "scrape-openai",
+      "name": "OpenAI: Categorize & Score",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1010, 260],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1500
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $('Deduplicate & Batch').all();\nconst aiItems = $input.all();\n\nreturn aiItems.map((res, idx) => {\n  const src = items[idx]?.json || {};\n  let parsed;\n  try {\n    parsed = JSON.parse(res.json.choices?.[0]?.message?.content || '{}');\n  } catch {\n    parsed = { category: 'general', relevance_score: 50, summary: src.title || '', tags: [] };\n  }\n\n  return {\n    json: {\n      external_id: src.id || `item_${idx}`,\n      title: src.title || '',\n      url: src.url || '',\n      source_url: src.source_url || '',\n      category: String(parsed.category || 'general'),\n      relevance_score: Number(parsed.relevance_score ?? 50),\n      summary: String(parsed.summary || ''),\n      tags: Array.isArray(parsed.tags) ? parsed.tags : [],\n      scraped_at: src.scraped_at || new Date().toISOString()\n    }\n  };\n});"
+      },
+      "id": "scrape-merge",
+      "name": "Merge & Normalize Output",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1340, 200]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO scraped_items (external_id, title, url, source_url, category, relevance_score, summary, tags, scraped_at)\nVALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9)\nON CONFLICT (url) DO UPDATE SET\n  title = EXCLUDED.title,\n  category = EXCLUDED.category,\n  relevance_score = EXCLUDED.relevance_score,\n  summary = EXCLUDED.summary,\n  tags = EXCLUDED.tags,\n  updated_at = NOW();",
+        "options": {
+          "queryReplacement": "={{ [$json.external_id, $json.title, $json.url, $json.source_url, $json.category, $json.relevance_score, $json.summary, JSON.stringify($json.tags), $json.scraped_at] }}"
+        }
+      },
+      "id": "scrape-pg-upsert",
+      "name": "Postgres: Upsert Item",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1580, 170]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SLACK_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: `📰 Scraped Digest Item (${$json.relevance_score}/100 · ${$json.category})\\n*${$json.title}*\\n${$json.summary}\\n<${$json.url}>` }) }}",
+        "options": {}
+      },
+      "id": "scrape-slack",
+      "name": "Slack: Post Digest",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1580, 330],
+      "continueOnFail": true
+    }
+  ],
+  "connections": {
+    "Schedule: Daily Run": {
+      "main": [[{ "node": "HTTP: Call TS Scraper", "type": "main", "index": 0 }]]
+    },
+    "HTTP: Call TS Scraper": {
+      "main": [[{ "node": "Deduplicate & Batch", "type": "main", "index": 0 }]]
+    },
+    "Deduplicate & Batch": {
+      "main": [[{ "node": "OpenAI: Categorize & Score", "type": "main", "index": 0 }]]
+    },
+    "OpenAI: Categorize & Score": {
+      "main": [[{ "node": "Merge & Normalize Output", "type": "main", "index": 0 }]]
+    },
+    "Merge & Normalize Output": {
+      "main": [
+        [
+          { "node": "Postgres: Upsert Item", "type": "main", "index": 0 },
+          { "node": "Slack: Post Digest", "type": "main", "index": 0 }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": [
+    { "name": "web-scraping" },
+    { "name": "ai-pipeline" },
+    { "name": "typescript" }
+  ]
+}
